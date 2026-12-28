@@ -30,7 +30,7 @@ layers:
 New duration constants get a line in CONSTANTS; new grid-sensitive stages get
 a behavior check. Run after touching any of them:
 
-    python grid_check.py
+    python goblintrain.py check
 """
 import json
 import re
@@ -107,7 +107,8 @@ MIRRORED_INFER = {
     "REV_SUPPORT_S": "REV_SUPPORT_S",
     "PHASE_RUN_K": "PHASE_RUN_K",
 }
-STYLE_RS = REPO / "goblinscript" / "src" / "style.rs"
+CLIENT_SRC = REPO / "goblinscript" / "src"
+STYLE_RS = CLIENT_SRC / "style.rs"
 # autocrop.py name -> autocrop.rs name. The crop recipe is written twice and
 # the two copies decide the same rects, so a constant moved on one side only
 # is a silent divergence between what is tuned and what ships.
@@ -121,17 +122,11 @@ MIRRORED_CROP = {
     "MIN_SIDE_FRAC": "MIN_SIDE_FRAC",
     "IDENT_FRAC": "IDENT_FRAC",
 }
-CROP_RS = REPO / "goblinscript" / "src" / "autocrop.rs"
+CROP_RS = CLIENT_SRC / "autocrop.rs"
 # The deploy bundle's grid, and the Rust side's copy of where row 0 sits.
 BUNDLE_MANIFEST = (REPO / "goblinscript"
                    / "bundle" / "manifest.json")
-BUNDLE_RS = REPO / "goblinscript" / "src" / "bundle.rs"
-# Definitions this tree AUTHORS and goblinscript embeds verbatim. They are two
-# repositories now, so each side carries its own copy and a copy is a thing that
-# drifts: the prior would score artifacts against a different fit, and the
-# projector would make the preview aim somewhere the render does not. Byte
-# equality is the whole check -- neither file has a "close enough".
-MIRRORED_FILES = {"artifact_prior.json": common.WEIGHTS_DIR / "artifact_prior.json"}
+BUNDLE_RS = CLIENT_SRC / "bundle.rs"
 
 
 def track(t):
@@ -256,21 +251,16 @@ def check_crop_fixture():
           f"{want['box'][0] * g:.2f} cells)")
 
 
-def check_embedded_files():
-    """goblinscript embeds this tree's prior and projector at build time, from
-    its own copies. Byte-identical, or the two decodes are not the same one."""
-    for name, ours in MIRRORED_FILES.items():
-        theirs = REPO / "goblinscript" / "src" / name
-        if not theirs.exists():
-            print(f"mirror: goblinscript/src/{name} absent, skipped")
-            continue
-        a, b = ours.read_bytes(), theirs.read_bytes()
-        assert a == b, \
-            f"goblinscript/src/{name} is not this tree's {name} " \
-            f"({len(a)} vs {len(b)} bytes) -- the embedded copy has drifted " \
-            f"from the definition it is supposed to be"
-    print(f"mirror: {len(MIRRORED_FILES)} embedded files byte-identical "
-          f"({', '.join(MIRRORED_FILES)})")
+def check_artifact_prior():
+    """The client must score artifacts with the same prior as Python."""
+    client = CLIENT_SRC / "artifact_prior.json"
+    if not CLIENT_SRC.exists():
+        print("mirror: GoblinScript submodule absent, skipped artifact prior")
+        return
+    assert client.is_file(), f"missing GoblinScript artifact prior: {client}"
+    assert client.read_bytes() == (common.WEIGHTS_DIR / client.name).read_bytes(), \
+        "goblinscript/src/artifact_prior.json differs from weights/artifact_prior.json"
+    print("mirror: artifact_prior.json byte-identical")
 
 
 def check_row_clock():
@@ -675,7 +665,7 @@ def main():
     check_rust_mirror()
     check_crop_mirror()
     check_crop_fixture()
-    check_embedded_files()
+    check_artifact_prior()
     check_row_clock()
     check_labels()
     check_actions()

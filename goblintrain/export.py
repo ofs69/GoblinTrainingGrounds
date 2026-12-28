@@ -54,7 +54,7 @@ def run(project, run_spec, pack=None, label="", bundle=None, clip_id=None,
     else:
         args.out = str(bundle)
         log(f"writing a new bundle at {bundle} with pack {pack}")
-    export_bundle.run(args)
+    export_bundle.run(args, project=project)
     if not parity:
         return 0
     cid = parity_clip(project, clip_id)

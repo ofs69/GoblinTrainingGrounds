@@ -8,7 +8,7 @@ dies at any point can be cleaned up by the next command: :func:`recover`
 rolls an unfinished commit back, or finishes bookkeeping for one whose
 records already landed.
 
-Two kinds:
+Transaction kinds:
 
 ``add``
     Files are staged, then moved into the project; ``records`` are
@@ -21,14 +21,20 @@ Two kinds:
     leave the manifest and the map. Done once no removed ID is in the
     manifest.
 
+``bundle``
+    Replace exported graphs and publish the bundle manifest last. The
+    transaction holds the originals until that last rename succeeds.
+
 The done-condition is what recovery reads, so a crash between the file
 moves and the manifest write rolls back, and a crash after the manifest
 write only cleans up.
 """
+import contextlib
 import json
 import os
 import secrets
 import shutil
+import tempfile
 import time
 from pathlib import Path
 
@@ -52,7 +58,7 @@ def _rel(project, path):
 
 class Transaction:
     def __init__(self, project, kind, ids):
-        if kind not in ("add", "remove"):
+        if kind not in ("add", "remove", "bundle"):
             raise ValueError(kind)
         self.project = project
         self.kind = kind
@@ -97,6 +103,20 @@ class Transaction:
         self.abort()
         return False
 
+    def _rename(self, moves):
+        project = self.project
+        self._journal({"state": "committing",
+                       "moves": [[_rel(project, s), _rel(project, d)]
+                                 for s, d in moves]})
+        self.committing = True
+        try:
+            for s, d in moves:
+                d.parent.mkdir(parents=True, exist_ok=True)
+                os.rename(s, d)
+        except BaseException:
+            recover(project)
+            raise
+
     def commit(self, moves, records=(), sources=None, trash_record=None):
         """Perform ``moves`` ((src, dst) pairs, all on the project's volume),
         then the record updates the kind implies, then clean up.
@@ -108,6 +128,21 @@ class Transaction:
         """
         project = self.project
         moves = [(Path(s), Path(d)) for s, d in moves]
+        if self.kind == "bundle":
+            # The last source is the commit marker used by recovery.
+            if not moves or moves[-1][0] != self.dir / "new" / "manifest.json":
+                raise ValueError("the bundle manifest must be last")
+            replacements = []
+            for i, (src, dst) in enumerate(moves):
+                if not src.is_file() or (dst.exists() and not dst.is_file()):
+                    raise ProjectError("invalid bundle file in transaction")
+                if dst.exists():
+                    replacements.append((dst, self.path("old", str(i))))
+                replacements.append((src, dst))
+            self._rename(replacements)
+            self.done = True
+            shutil.rmtree(self.dir)
+            return
         for s, d in moves:
             if not s.exists():
                 raise ProjectError(f"transaction {self.id}: staged file "
@@ -135,19 +170,7 @@ class Transaction:
                 atomic_write_text(self.trash_path(TRASH_RECORD),
                                   json.dumps(trash_record, indent=1))
 
-        self.committing = True
-        self._journal({"state": "committing",
-                       "moves": [[_rel(project, s), _rel(project, d)]
-                                 for s, d in moves]})
-        try:
-            for s, d in moves:
-                d.parent.mkdir(parents=True, exist_ok=True)
-                os.rename(s, d)
-        except BaseException:
-            # A rename failed or the user interrupted: the journal names
-            # every move, so roll back now rather than at the next open.
-            recover(project)
-            raise
+        self._rename(moves)
 
         if self.kind == "add":
             if sources:
@@ -165,7 +188,33 @@ class Transaction:
         shutil.rmtree(self.dir)
 
 
+@contextlib.contextmanager
+def bundle_stage(project, out):
+    """Keep unfinished graphs outside the bundle, even when adding a pack."""
+    local = project is not None and out.resolve().is_relative_to(project.root.resolve())
+    with contextlib.ExitStack() as stack:
+        if local:
+            tx = stack.enter_context(Transaction(project, "bundle", []))
+            stage = tx.dir / "new"
+            stage.mkdir()
+        else:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            stage = Path(stack.enter_context(tempfile.TemporaryDirectory(
+                dir=out.parent, prefix=".export-")))
+        yield stage
+        files = [*stage.rglob("*.onnx"), stage / "manifest.json"]
+        moves = [(p, out / p.relative_to(stage)) for p in files]
+        if local:
+            tx.commit(moves)
+        else:
+            for src, dst in moves:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(src, dst)
+
+
 def _is_done(project, journal):
+    if journal.get("kind") == "bundle":
+        return not (project.root / journal["moves"][-1][0]).exists()
     have = set(project.ids())
     ids = set(journal.get("ids", []))
     if journal.get("kind") == "add":

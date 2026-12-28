@@ -265,23 +265,25 @@ def build_parser():
         "export",
         help="export a model into a GoblinScript bundle as a pack, then "
              "run parity",
-        description="The bundle is <project>/bundle unless --bundle says "
-                    "otherwise; the first export writes it whole, a later "
-                    "one adds its pack. Needs a CUDA device.")
+        description="The default bundle is projects/<project>/bundle. "
+                    "The first export creates it and later exports add packs. "
+                    "Every export strips ONNX annotations and checks the bundle "
+                    "for local usernames and paths. "
+                    "Needs a CUDA device.")
     project_arg(sp)
     sp.add_argument("--run", required=True, metavar="MODEL",
                     help="a run of this project, a shipped release or a "
                          "checkpoint path")
-    sp.add_argument("--pack", help="the pack's name (default: the model's)")
-    sp.add_argument("--label", default="", help="one line about the pack")
+    sp.add_argument("--pack", help="public pack name (defaults to the model name)")
+    sp.add_argument("--label", default="", help="one public line about the pack")
     sp.add_argument("--bundle", metavar="DIR", help="the bundle directory")
     sp.add_argument("--clip", metavar="ID",
-                    help="the prepared clip parity runs on (default: the "
-                         "first of the holdout roster)")
+                    help="prepared clip for parity (search order: gate, "
+                         "holdout, then scripted clips)")
     sp.add_argument("--rust", action="store_true",
-                    help="also drive the built goblinscript binary")
-    sp.add_argument("--exe", help="that binary (default: the newest build "
-                                  "under goblinscript/)")
+                    help="also check the GoblinScript decoder without opening the GUI")
+    sp.add_argument("--exe", help="GoblinScript executable for --rust, such as "
+                                  "the one in an unpacked release")
     sp.add_argument("--no-parity", action="store_true")
     sp.set_defaults(fn=cmd_export)
 

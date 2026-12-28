@@ -4,8 +4,10 @@ Train, fine-tune, evaluate and export the models that
 [GoblinScript](https://github.com/ofs69/GoblinScript) uses to draft
 funscripts.
 
-GoblinScript is the inference client. It takes a video and writes a
-funscript. This repository produces its models. It contains:
+The [GoblinScript desktop app](goblinscript/README.md) lets you queue
+videos, check crops and edit drafts. The same executable accepts files
+and folders on the command line. This repository produces its models.
+It contains:
 
 - the two released models (v0.5.1 and v0.6.0)
 - the frozen perception that both models use
@@ -14,8 +16,9 @@ funscript. This repository produces its models. It contains:
 
 ## Do you need to train?
 
-To get drafts, you do not need to train. GoblinScript and
-`goblintrain draft` draft with v0.6.0.
+For drafts, open GoblinScript and choose a model from its bundle.
+The default depends on the bundle. The Python command
+`python goblintrain.py draft` defaults to v0.6.0.
 
 The size of a training set is measured in hours of scripted footage, not
 in number of clips. v0.6.0 trained on approximately 105 hours of scripted
@@ -42,8 +45,8 @@ if its eval on the holdout is better than the eval of v0.6.0 (see
     or newer card, because training uses bf16. `export` uses DirectML to
     check the encoder graph and to run parity. DirectML is available only
     on Windows. Thus train and eval on Linux, then export on Windows.
-  - GoblinScript drafts on any GPU through DirectML. Only this
-    repository needs the PyTorch GPU.
+  - The standalone GoblinScript client uses DirectML on Windows or
+    CUDA on supported NVIDIA systems. It runs without PyTorch.
 - Python 3.11.
 - `ffmpeg` and `ffprobe` on your PATH. Any build from the last few years
   works.
@@ -265,9 +268,16 @@ is, export it:
 python goblintrain.py export mine --run mine --pack mine
 ```
 
-`export` adds your pack to a GoblinScript bundle. It checks that the
-exported decode gives the same result as the Python decode on a clip of
-your project.
+`export` adds your pack to a GoblinScript bundle and checks the exported
+decode against Python on a prepared clip. With GoblinScript on your PATH,
+open the desktop app with the exported pack from this repository's root.
+
+```
+goblinscript --bundle projects/mine/bundle --model mine
+```
+
+See [Export and parity](docs/EXPORT.md) for batch drafting and checking
+the Rust decoder with a specific executable.
 
 Train a new trunk from a random init. Use this path only for a dataset
 that is larger than the approximately 105 scripted hours of v0.6.0:
@@ -390,8 +400,8 @@ goblintrain/        the code behind it
 recipes/            the settings the released models trained with
 weights/            frozen perception, released checkpoints, their hashes
 docs/               the model, the data format, training, evaluation, export
-tests/              the smoke test and the transaction test
-goblinscript/       the inference client, as a submodule
+tests/              transaction, import, parity and smoke tests
+goblinscript/       desktop app and command-line client (Git submodule)
 projects/           your projects, one directory each (ignored by git)
 ```
 

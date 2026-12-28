@@ -34,8 +34,7 @@ Three stages, each against ground truth on disk (the third is opt-in):
               and it gets there without the encoder's int8 divergence in the
               way, so a discrepancy is attributable instead of inferable.
 
-``--ep`` picks the backend every graph runs on and defaults to DirectML: what
-a user actually runs, and where fp16 range and fused-kernel numerics show up.
+The encoder check defaults to DirectML. The head graphs run on the CPU.
 The encoder graph exports with packed-QKV attention, which ORT implements on
 the vendor backends but NOT on its CPU provider, so the latent stage cannot
 run on ``--ep CPUExecutionProvider`` at all -- that provider is the fp32
@@ -43,8 +42,7 @@ no-vendor-kernel reference, a deliberate numerics comparison rather than a
 fallback, and a silent fall back to it is refused rather than reported as the
 requested backend's own numbers.
 
-    python parity.py --dataset projects/mine --id <clip> --windows 2 \
-        --ep DmlExecutionProvider
+    python goblintrain.py export mine --run mine --clip <id> --rust
 
 What the shipped (packed-attention, fp16) bundle reads on DirectML: latents
 corr 0.999630, 82.4% of int8 values bit-identical, 0.27% off by more than one
@@ -61,6 +59,9 @@ cover that.
 """
 import argparse
 import json
+import os
+import re
+import subprocess
 import time
 from pathlib import Path
 
@@ -197,6 +198,23 @@ def latent_parity(args, sess, man):
     return worst_corr
 
 
+def head_window(head, x, cut, fs, chunk, ctx, previous):
+    """Mirror heads.rs. Only a full window can consume the previous suffix."""
+    n = x.shape[1]
+    feeds = {"x_i8": x, "cut": cut}
+    if previous is not None and n == chunk + 2 * ctx:
+        start, prefix = previous
+        if start == fs:
+            feeds = {"x_i8": x[:, 2 * ctx:], "cut": cut[:, 2 * ctx:],
+                     "pooled_prefix": prefix}
+    out = dict(zip((v.name for v in head.get_outputs()), head.run(None, feeds),
+                   strict=True))
+    pooled = out.pop("pooled", None)
+    if pooled is None or not ctx or n < 2 * ctx:
+        return out, None
+    return out, (fs + n - 2 * ctx, pooled[:, :, -2 * ctx:].copy())
+
+
 def track_parity(args, man, bundle):
     """Exported head+env over the CACHED latents vs jepa_infer's own forward."""
     import onnxruntime as ort
@@ -231,6 +249,7 @@ def track_parity(args, man, bundle):
     got = {k: np.full(T, np.nan) for k in keys}
     ran = np.zeros(T, bool)                 # rows the graphs wrote
     t0 = time.time()
+    previous = None
     for s in range(0, T, chunk):
         e = min(s + chunk, T)
         fs = s if e - s >= man["min_chunk"] else max(0, e - man["min_chunk"])
@@ -243,9 +262,7 @@ def track_parity(args, man, bundle):
         oe = off + (e - s)
         x = np.ascontiguousarray(ds.feats[fs:fe].numpy())[None]    # int8
         cut = ds.cut[fs:fe].numpy()[None].astype(np.float32)
-        out = head.run(None, {"x_i8": x, "cut": cut})
-        names = [o.name for o in head.get_outputs()]
-        o = dict(zip(names, out))
+        o, previous = head_window(head, x, cut, fs, chunk, ctx, previous)
         got["vmarg"][s:e] = o["vmarg"][0][off:oe]
         got["level"][s:e] = o["level"][0][off:oe]
         got["blo"][s:e] = o["ext_lo"][0][off:oe]
@@ -318,19 +335,35 @@ def track_parity(args, man, bundle):
 
 
 def find_exe(given):
-    """The binary to drive: what was asked for, else the newest build."""
+    """Choose the application, skipping builds whose entry point is the UI lab."""
     if given:
-        p = Path(given)
-        if not p.exists():
+        p = Path(given).resolve()
+        if not p.is_file():
             raise SystemExit(f"no goblinscript binary at {p}")
-        return p
-    found = [p for p in (GS / "target/release/goblinscript.exe",
-                         GS / "target/debug/goblinscript.exe",
-                         GS / "dist/goblinscript.exe") if p.exists()]
-    if not found:
-        raise SystemExit("no goblinscript binary built -- `cargo build "
-                         "--release` in goblinscript/, or pass --exe")
-    return max(found, key=lambda p: p.stat().st_mtime)
+        candidates = [p]
+    else:
+        name = "goblinscript.exe" if os.name == "nt" else "goblinscript"
+        builds = (GS / d / name for d in ("target/release", "target/debug", "dist"))
+        candidates = sorted((p for p in builds if p.is_file()),
+                            key=lambda p: p.stat().st_mtime, reverse=True)
+
+    # Cargo puts both binaries at the same path. Probe before handing the
+    # executable any project data. The lab accepts --lab instead of --bundle.
+    for exe in candidates:
+        try:
+            help_text = subprocess.check_output(
+                [str(exe), "--help"], stdin=subprocess.DEVNULL,
+                stderr=subprocess.PIPE, timeout=15)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise SystemExit(f"could not start {exe} for --rust: {exc}") from exc
+        options = help_text.split()
+        if b"--bundle" in options and b"--lab" not in options:
+            return exe
+        if given:
+            raise SystemExit("Use --exe with a GoblinScript application build. "
+                             f"The UI lab cannot run parity checks ({exe}).")
+    raise SystemExit("no GoblinScript application build found. Run "
+                     "`cargo build --release` in goblinscript/ or pass --exe.")
 
 
 def rust_parity(args, man, bundle):
@@ -348,7 +381,6 @@ def rust_parity(args, man, bundle):
     does not look like that: it lands on the rows around a chunk boundary and
     leaves the interior alone, which is why the report splits the two.
     """
-    import subprocess
     import tempfile
 
     exe = find_exe(args.exe)
@@ -467,10 +499,8 @@ def build_parser():
                          "the reference)")
     ap.add_argument("--dataset", default=None, help="the project directory")
     ap.add_argument("--ckpt", default=None,
-                    help="Python reference checkpoint. Default: the bundle "
-                         "manifest's own source checkpoint -- comparing "
-                         "against any OTHER model measures the models' "
-                         "difference, not the export's")
+                    help="Local Python reference checkpoint for track and Rust "
+                         "parity. Export supplies this directly.")
     ap.add_argument("--bundle", default=str(GS / "bundle"))
     ap.add_argument("--pack", default=None,
                     help="the model of the bundle to check, by pack name; "
@@ -499,7 +529,7 @@ def build_parser():
     # NOTE: --ep governs the ENCODER stage; the tracks stage's head graphs
     # are pinned to the CPU provider (see track_parity)
     ap.add_argument("--ep", default="DmlExecutionProvider",
-                    help="execution provider for EVERY graph this runs. The "
+                    help="execution provider for the encoder graph. The "
                          "default is the backend a user actually runs, which "
                          "is where fp16 range and fused-kernel numerics show "
                          "up -- and the encoder graph's packed-QKV attention "
@@ -519,14 +549,15 @@ def run(args):
     import onnxruntime as ort
     bundle = Path(args.bundle)
     man = resolve_manifest(bundle, args.pack)
-    if args.ckpt is None:
-        # the manifest's pointer is repo-relative when the checkpoint
-        # lives inside the tree
+    if args.ckpt is None and (not args.skip_tracks or args.rust):
+        if re.fullmatch(r"model-[0-9a-f]{16}", man["checkpoint"]):
+            raise SystemExit("track parity requires the local reference checkpoint "
+                             "(--ckpt). The bundle stores only a model ID.")
+        # Older manifests may carry a repo-relative reference.
         p = Path(man["checkpoint"])
         args.ckpt = str(p if p.is_absolute() else ROOT / p)
-    print(f"bundle pack {man['pack']}: {man['checkpoint']} (epoch "
-          f"{man['epoch']}, basis {man['basis_id']})\n"
-          f"python reference {args.ckpt}\n", flush=True)
+    print(f"bundle pack {man['pack']} (epoch "
+          f"{man['epoch']}, basis {man['basis_id']})\n", flush=True)
 
     ok = True
     if not args.skip_latents:

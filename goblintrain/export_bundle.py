@@ -1,12 +1,10 @@
 """A released checkpoint + the frozen perception -> the GoblinScript ONNX bundle.
 
-GoblinScript (``goblinscript/``, the Rust deploy CLI) runs no PyTorch: every net it
-needs is an ONNX graph exported here, and everything that is NOT a net (ffmpeg
-decode, tubelet grouping, the int8 round-trip, boundary statistics, composed
-styling, funscript emission) is Rust. This script is the ONLY seam between
-training and the product.
+The GoblinScript desktop app and CLI share a Rust inference pipeline.
+They load the ONNX graphs exported here and run without PyTorch.
 
-Five graphs + a manifest land in ``--out`` (default ``goblinscript/bundle/``):
+The first export writes five graphs and a manifest. Later packs reuse
+the first two graphs. The default destination is ``projects/<project>/bundle/``.
 
   vjepa_pca.onnx  uint8 frame windows -> whitened latent rows. The frozen
                   encoder with the frozen PCA basis FOLDED IN as a final
@@ -23,15 +21,14 @@ Five graphs + a manifest land in ``--out`` (default ``goblinscript/bundle/``):
                   track composed styling reads (marginal velocity, level,
                   both rails, the dwell and reversal probabilities), a
                   per-row ``conf`` score (the model's own expected agreement
-                  with a human script -- a decode-time signal the review
-                  page surfaces, never read by styling), and the trunk
+                  with a human script, independent of styling), and the trunk
                   features ``h`` the envelope decode needs. The int8 dequant
                   scale and the level decode temperature are baked in. W is
-                  dynamic: the deploy chunk is 1024 rows, the tail short.
+                  dynamic. The optional pooled_prefix input reuses rows of
+                  the previous window's pooled output before the projection.
   mask.onnx       one int8 latent row -> its attention gate. The mask net
-                  alone, one row at a time -- the ROI GoblinScript's viewport
-                  draws while the encoder runs (it combines the heads the
-                  way the pooling does). The int8 dequant scale is baked in.
+                  processes one row at a time for auto-crop and the GUI
+                  preview. The int8 dequant scale is baked in.
   env_step.onnx   one step of the generative envelope's autoregressive decode
                   (h_t + the context buffer -> the next envelope value).
                   Exported as a STEP, not an unrolled loop: Rust drives the
@@ -59,8 +56,6 @@ never what ships.
 import argparse
 import contextlib
 import json
-import os
-import shutil
 import sys
 import time
 from pathlib import Path
@@ -72,6 +67,8 @@ import torch.nn.functional as F
 ROOT = Path(__file__).resolve().parent.parent   # the repository
 
 from . import common                                    # noqa: E402
+from . import bundle_privacy, tx
+from .bundle_privacy import drop_provenance
 from . import encoders                                  # noqa: E402
 from . import jepa_infer                                # noqa: E402
 from . import perception as P                           # noqa: E402
@@ -255,17 +252,6 @@ class TransNetProb(torch.nn.Module):
         return torch.sigmoid(one_hot)[..., 0]     # (1,100)
 
 
-def ckpt_rel(ckpt):
-    """The manifest's source-checkpoint pointer: repo-relative when the
-    checkpoint lives inside the tree, so a bundle carries no absolute
-    path. parity.py resolves it against the repository root."""
-    p = Path(ckpt).resolve()
-    try:
-        return p.relative_to(ROOT).as_posix()
-    except ValueError:
-        return p.as_posix()
-
-
 class Head(torch.nn.Module):
     """Mask net + attention pooling + TCN + every head composed styling
     reads.
@@ -273,7 +259,7 @@ class Head(torch.nn.Module):
     Mirrors ``JepaModel.forward``'s non-generative half exactly (the
     marginal velocity is the pre-recombination phase track -- what
     jepa_infer styles from). It also emits the per-row confidence head
-    (styling ignores it; the review page renders it) and the trunk
+    (reported separately from styling) and the trunk
     features, so the envelope's autoregressive decode can run as a
     separate stepped graph.
     """
@@ -321,16 +307,10 @@ class MaskGate(torch.nn.Module):
     the frontend is deterministic) -- so a single-row forward computes exactly
     the gate the draft's own attention pooling used on that row.
 
-    Kept OUT of ``head.onnx``, which already computes this and discards it, for
-    a reason that is about wall clock rather than arithmetic. The head does not
-    load until a whole stage after the encoder, and the encode stage is the long
-    one: a gate emitted from the head would light the viewport for the last few
-    seconds of a draft and leave it dark for the minutes before. Emitting it
-    from the head is also ~19 MB of gate per 1024-row chunk against 18 KB for
-    one row here. This stack is ~40 M multiply-adds (128->48 3x3, 48->32 3x3,
-    32->8 1x1 over 576 cells), so `encode.rs` runs it per window on a single CPU
-    thread without taking anything from the encoder or from the batch's
-    concurrent transcode.
+    The GUI samples one row per encoder window on a separate CPU thread.
+    This yields a preview before the head finishes its first chunk and
+    returns 18 KB of gate values per sample. Returning every gate from
+    the head would cost about 19 MB per 1024-row chunk.
     """
 
     def __init__(self, model, scale=INT8_SCALE):
@@ -420,13 +400,12 @@ def strip_allowzero(path):
     dropping it is a rewrite of the graph's encoding, not of its computation.
     Any node whose target genuinely holds a zero is left alone and reported.
 
-    The same pass drops the exporter's provenance (:func:`drop_provenance`),
-    so every graph a bundle carries goes through it.
+    Drop exporter annotations before verification. The final privacy
+    check also covers any graphs inherited from an existing bundle.
     """
     import onnx
     m = onnx.load(str(path))
     dropped = drop_provenance(m)
-    const = {i.name for i in m.graph.initializer}
     vals = {i.name: onnx.numpy_helper.to_array(i) for i in m.graph.initializer}
     stripped, kept = 0, 0
     for n in m.graph.node:
@@ -448,48 +427,9 @@ def strip_allowzero(path):
         print(f"  {path.name}: dropped allowzero on {stripped} Reshape nodes"
               + (f" ({kept} kept -- real zero targets)" if kept else "")
               + "  [DirectML]", flush=True)
-    _ = const
 
 
-def drop_provenance(m):
-    """Clear what the exporter records about where a graph came from: the
-    dynamo exporter stamps every node with its Python stack trace, which
-    holds absolute paths (the user's home and the repository's location)
-    into a file meant to be shared. Metadata and doc strings carry no
-    semantics; ORT reads neither. Returns the number of entries cleared."""
-    n = 0
-
-    def clear(obj):
-        nonlocal n
-        if len(obj.metadata_props):
-            n += len(obj.metadata_props)
-            del obj.metadata_props[:]
-        if getattr(obj, "doc_string", ""):
-            n += 1
-            obj.doc_string = ""
-
-    def walk(g):
-        clear(g)
-        for v in (*g.input, *g.output, *g.value_info, *g.initializer):
-            clear(v)
-        for node in g.node:
-            clear(node)
-            for a in node.attribute:
-                if a.HasField("g"):
-                    walk(a.g)
-                for sub in a.graphs:
-                    walk(sub)
-
-    clear(m)
-    walk(m.graph)
-    for f in m.functions:
-        clear(f)
-        for node in f.node:
-            clear(node)
-    return n
-
-
-def fuse_attention(path, packed=True):
+def fuse_attention(path, packed=True, *, group_rope=False):
     """Collapse each exported attention block into one fused-kernel node.
 
     The exporter emits attention as separate ONNX nodes, which forces the
@@ -659,6 +599,11 @@ def fuse_attention(path, packed=True):
     g.node.extend(out)
     if not any(o.domain == "com.microsoft" for o in m.opset_import):
         m.opset_import.append(helper.make_opsetid("com.microsoft", 1))
+    if packed and group_rope:
+        from .onnx_rope import group_rotary
+        grouped = group_rotary(m)
+        print(f"  {path.name}: grouped and checked {grouped} rotary blocks",
+              flush=True)
     onnx.save(m, str(path))
     print(f"  {path.name}: fused {sites} attention blocks into "
           f"MultiHeadAttention", flush=True)
@@ -686,8 +631,19 @@ def verify(path, feeds, refs, label, tol, corr_gate=None, eps=None):
     t0 = time.time()
     s = ort.InferenceSession(str(path), providers=eps or ["CPUExecutionProvider"])
     got = s.run(None, feeds)
+    if s.get_outputs()[-1].name == "pooled":
+        # Use a prefix containing the fixture's cut. Every track, including
+        # the envelope's trunk features, must survive the join unchanged.
+        split = feeds["cut"].shape[1] // 2
+        suffix = {k: v[:, split:] for k, v in feeds.items()}
+        prefix = {k: v[:, :split] for k, v in feeds.items()}
+        suffix["pooled_prefix"], = s.run(["pooled"], prefix)
+        reused = s.run(None, suffix)
+        if any(not np.array_equal(a, b) for a, b in zip(got, reused, strict=True)):
+            raise SystemExit("head: pooled prefix changed the full-window result")
+        got.pop()  # pooled is internal to the ONNX decoder
     worst, worst_corr, finite = 0.0, 1.0, True
-    for g, r in zip(got, refs):
+    for g, r in zip(got, refs, strict=True):
         a = np.asarray(g, np.float64).ravel()
         b = r.detach().float().cpu().numpy().astype(np.float64).ravel()
         # a NaN would drop out of max() and min() and pass the gate
@@ -777,7 +733,7 @@ def build_parser():
     return ap
 
 
-def run(args):
+def run(args, *, project=None):
     """Export under a parsed ``build_parser()`` namespace."""
     # torch.onnx's exporter prints a few non-ASCII glyphs (a success tick) as
     # it traces each graph. On Windows a PIPED stdout defaults to the cp1252
@@ -817,7 +773,8 @@ def run(args):
         for k in ("grid_fps", "tubelet_stride", "alignments"):
             setattr(args, k, type(getattr(args, k))(prior[k]))
         out = into
-    pack_name = args.pack or Path(args.ckpt).resolve().parent.name
+    pack_name = bundle_privacy.component(
+        args.pack or Path(args.ckpt).resolve().parent.name)
     if prior is not None and pack_name in prior["packs"]:
         raise SystemExit(f"{into} already carries a pack named {pack_name}")
     basis = Path(args.basis)
@@ -828,7 +785,7 @@ def run(args):
     model, ck = load_model(args.ckpt, "cpu")
     arch = ck["arch"]
     dim = int(arch["dim"])
-    print(f"checkpoint {args.ckpt} (epoch {ck['epoch']}, v_std "
+    print(f"pack {pack_name} (epoch {ck['epoch']}, v_std "
           f"{ck['v_std']:.2f}, basis {ck.get('basis_id')})", flush=True)
 
     # ---- the frozen perception -------------------------------------------- #
@@ -877,34 +834,31 @@ def run(args):
         enc, tn = load_perception(args, ident, tap, dev, edtype, res, grid)
 
     # ---- export ----------------------------------------------------------- #
-    # Graphs are traced and verified in a sibling staging dir and promoted
-    # into --out file by file only once everything passed, so an abort or
-    # a failed verify leaves the bundle already in --out untouched. A pack
-    # added to a standing bundle stages beside its own directory.
-    stage = out.parent / (out.name + ".part") if full \
-        else out / "packs" / (pack_name + ".part")
-    if stage.exists():
-        shutil.rmtree(stage)
-    stage.mkdir(parents=True)
-    pstage = stage / "packs" / pack_name if full else stage
-    pstage.mkdir(parents=True, exist_ok=True)
-    print("exporting:", flush=True)
-    torch.manual_seed(0)
-    files = {}
-    pfiles = {}
+    with tx.bundle_stage(project, out) as stage:
+        pstage = stage / "packs" / pack_name
+        pstage.mkdir(parents=True)
+        print("exporting:", flush=True)
+        torch.manual_seed(0)
+        files = {}
+        pfiles = {}
 
-    f_enc = torch.randint(0, 255, (1, CLIP_LEN, res, res, 3),
-                          dtype=torch.uint8, device=dev)
-    f_tn = torch.randint(0, 255, (1, TN_WINDOW, 27, 48, 3), dtype=torch.uint8)
-    if full:
-        files["encoder"], files["transnet"], r_enc, r_tn = trace_perception(
-            enc, tn, tok_mu, Wp, grid, res, edtype, dev, stage, f_enc, f_tn,
-            packed=not args.cpu_attn)
-    pg = pack_graphs(model, arch, args, dim, grid, pstage, pfiles)
-    perc = dict(f_enc=f_enc, f_tn=f_tn, r_enc=r_enc, r_tn=r_tn) if full \
-        else None
-    finish(args, full, prior, out, stage, pstage, pack_name, files, pfiles,
-           pg, perc, model, ck, arch, bid, row_hz, res, grid, dim, edtype)
+        f_enc = torch.randint(0, 255, (1, CLIP_LEN, res, res, 3),
+                              dtype=torch.uint8, device=dev)
+        f_tn = torch.randint(0, 255, (1, TN_WINDOW, 27, 48, 3), dtype=torch.uint8)
+        if full:
+            files["encoder"], files["transnet"], r_enc, r_tn = trace_perception(
+                enc, tn, tok_mu, Wp, grid, res, edtype, dev, stage, f_enc, f_tn,
+                packed=not args.cpu_attn)
+        pg = pack_graphs(model, arch, args, dim, grid, pstage, pfiles)
+        perc = dict(f_enc=f_enc, f_tn=f_tn, r_enc=r_enc, r_tn=r_tn) if full \
+            else None
+        man = finish(args, full, prior, out, stage, pack_name, files, pfiles,
+                     pg, perc, model, ck, arch, bid, row_hz, res, grid, dim, edtype)
+
+    total = sum(p.stat().st_size for p in out.rglob("*") if p.is_file())
+    print(f"\nbundle -> {out}  ({total / 1e6:.0f} MB; packs "
+          f"{sorted(man['packs'])}, default {man['default']})", flush=True)
+    print(json.dumps(man["packs"][pack_name]["heads"]), flush=True)
 
 
 BUNDLE_VERSION = 5     # bundle.rs BUNDLE_VERSION: one perception, named
@@ -964,7 +918,7 @@ def trace_perception(enc, tn, tok_mu, Wp, grid, res, edtype, dev, stage,
         export(m_enc, (f_enc,), p_enc, ["frames"], ["lat"])
     # ...then hand the attention back to a fused kernel. Runs BEFORE verify(),
     # so the export's own torch check measures the graph that actually ships.
-    fuse_attention(p_enc, packed=packed)
+    fuse_attention(p_enc, packed=packed, group_rope=edtype is torch.float16)
 
     # TransNetV2 exports via the TorchScript path (its color-histogram scatter
     # trips the dynamo exporter on a console-encoding glyph, not a graph issue);
@@ -985,6 +939,9 @@ def pack_graphs(model, arch, args, dim, grid, pstage, pfiles):
     """The pack's three graphs into ``pstage`` (``pfiles`` names them):
     the head, the mask net's gate and the envelope step. Returns the
     fixtures and torch references the verify legs and the manifest read."""
+    import onnx
+    from .onnx_head import enable_pooled_prefix
+
     Wdim = torch.export.Dim("W", min=32, max=4096)
     # Latents are WHITENED (~unit variance, |x| < 8), so the int8 cache holds
     # roughly N(0, 1/scale). Verifying on uniform int8 instead would be an 8
@@ -1011,6 +968,10 @@ def pack_graphs(model, arch, args, dim, grid, pstage, pfiles):
     names.append("h")
     export(m_head, (f_x, f_cut), p_head, ["x_i8", "cut"], names,
            dynamic_shapes={"x_i8": {1: Wdim}, "cut": {1: Wdim}})
+    graph = onnx.load(p_head)
+    enable_pooled_prefix(graph)
+    onnx.checker.check_model(graph, full_check=True)
+    onnx.save(graph, p_head)
     pfiles["head"] = p_head
 
     # the viewport's graph: one row of the head's OWN int8 fixture, so the two
@@ -1052,11 +1013,9 @@ def pack_graphs(model, arch, args, dim, grid, pstage, pfiles):
                 env_state=env_state)
 
 
-def finish(args, full, prior, out, stage, pstage, pack_name, files, pfiles,
+def finish(args, full, prior, out, stage, pack_name, files, pfiles,
            pg, perc, model, ck, arch, bid, row_hz, res, grid, dim, edtype):
-    """Verify every traced graph, write the format-5 manifest and promote
-    the staged files: a full bundle whole, or one pack into a bundle that
-    stands."""
+    """Verify the new traces, then stage the checked format-5 bundle."""
     # ---- verify ----------------------------------------------------------- #
     if not args.no_verify:
         print("verifying (ORT vs torch):", flush=True)
@@ -1132,10 +1091,6 @@ def finish(args, full, prior, out, stage, pstage, pack_name, files, pfiles,
         top = dict(prior)
     pack = {
         "label": args.label,
-        # repo-relative when the checkpoint lives inside the tree: a
-        # bundle carries no absolute path, and parity resolves it
-        # against the repository root
-        "checkpoint": ckpt_rel(args.ckpt),
         "epoch": int(ck["epoch"]),
         "graphs": {k: v.name for k, v in pfiles.items()},
         # head config -- chunk/min_chunk are the jepa_infer forward windows
@@ -1209,31 +1164,8 @@ def finish(args, full, prior, out, stage, pstage, pack_name, files, pfiles,
     }
     man = top
     man["packs"] = dict(man["packs"], **{pack_name: pack})
-    man_tmp = stage / "manifest.json"
-    man_tmp.write_text(json.dumps(man, indent=2), "utf-8")
-
-    # ---- promote ---------------------------------------------------------- #
-    # graphs first, the manifest that names them last
-    if full:
-        out.mkdir(parents=True, exist_ok=True)
-        (out / "packs" / pack_name).mkdir(parents=True, exist_ok=True)
-        for p in files.values():
-            os.replace(p, out / p.name)
-        for p in pfiles.values():
-            os.replace(p, out / "packs" / pack_name / p.name)
-    else:
-        dst = out / "packs" / pack_name
-        if dst.exists():
-            shutil.rmtree(dst)
-        dst.mkdir(parents=True)
-        for p in pfiles.values():
-            os.replace(p, dst / p.name)
-    os.replace(man_tmp, out / "manifest.json")
-    shutil.rmtree(stage)
-    total = sum(p.stat().st_size for p in out.rglob("*") if p.is_file())
-    print(f"\nbundle -> {out}  ({total / 1e6:.0f} MB; packs "
-          f"{sorted(man['packs'])}, default {man['default']})", flush=True)
-    print(json.dumps(pack["heads"]), flush=True)
+    bundle_privacy.stage_bundle(stage, out, man)
+    return man
 
 
 def main():
